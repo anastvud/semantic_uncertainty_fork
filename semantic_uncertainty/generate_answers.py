@@ -13,7 +13,8 @@ from uncertainty.data.data_utils import load_ds
 from uncertainty.utils import utils
 from uncertainty.uncertainty_measures import p_true as p_true_utils
 from compute_uncertainty_measures import main as main_compute
-
+from dotenv import load_dotenv
+load_dotenv()
 
 utils.setup_logger()
 
@@ -32,7 +33,7 @@ def main(args):
 
     experiment_details = {'args': args}
     random.seed(args.random_seed)
-    user = os.environ['USER']
+    user = os.environ.get('USER', 'NASTIA')
     slurm_jobid = os.getenv('SLURM_JOB_ID', None)
     scratch_dir = os.getenv('SCRATCH_DIR', '.')
     if not os.path.exists(f"{scratch_dir}/{user}/uncertainty"):

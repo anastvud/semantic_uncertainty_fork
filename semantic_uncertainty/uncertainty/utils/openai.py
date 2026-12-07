@@ -1,10 +1,11 @@
 import os
 import hashlib
+from dotenv import load_dotenv
 from tenacity import retry, wait_random_exponential, retry_if_not_exception_type
 
 from openai import OpenAI
 
-
+load_dotenv()
 CLIENT = OpenAI(api_key=os.environ.get('OPENAI_API_KEY', False))
 
 

@@ -3,6 +3,7 @@ import copy
 import logging
 from collections import Counter
 import torch
+import os
 
 import accelerate
 
@@ -17,7 +18,10 @@ from huggingface_hub import snapshot_download
 
 from uncertainty.models.base_model import BaseModel
 from uncertainty.models.base_model import STOP_SEQUENCES
+from dotenv import load_dotenv
 
+load_dotenv()
+HF_TOKEN = os.environ.get("HF_TOKEN")
 
 class StoppingCriteriaSub(StoppingCriteria):
     """Stop generations when they match a particular text or token."""
@@ -112,7 +116,7 @@ class HuggingfaceModel(BaseModel):
 
             self.tokenizer = AutoTokenizer.from_pretrained(
                 f"{base}/{model_name}", device_map="auto",
-                token_type_ids=None)
+                token=HF_TOKEN)
 
             llama65b = '65b' in model_name and base == 'huggyllama'
             llama2_70b = '70b' in model_name and base == 'meta-llama'
@@ -170,6 +174,7 @@ class HuggingfaceModel(BaseModel):
             self.model = AutoModelForCausalLM.from_pretrained(
                 model_id,
                 device_map='auto',
+                token=HF_TOKEN,
                 max_memory={0: '80GIB'},
                 **kwargs,
             )
