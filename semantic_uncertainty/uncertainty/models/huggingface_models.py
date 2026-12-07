@@ -21,7 +21,7 @@ from uncertainty.models.base_model import STOP_SEQUENCES
 from dotenv import load_dotenv
 
 load_dotenv()
-HF_TOKEN = os.environ.get("HF_TOKEN")
+HF_TOKEN = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
 
 class StoppingCriteriaSub(StoppingCriteria):
     """Stop generations when they match a particular text or token."""
@@ -32,7 +32,7 @@ class StoppingCriteriaSub(StoppingCriteria):
         self.tokenizer = tokenizer
         self.match_on = match_on
         if self.match_on == 'tokens':
-            self.stops = [torch.tensor(self.tokenizer.encode(i)).to('cuda') for i in self.stops]
+            self.stops = [torch.tensor(self.tokenizer.encode(i)) for i in self.stops]
             print(self.stops)
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor):
@@ -43,7 +43,8 @@ class StoppingCriteriaSub(StoppingCriteria):
                 match = stop in generation
             elif self.match_on == 'tokens':
                 # Can be dangerous due to tokenizer ambiguities.
-                match = stop in input_ids[0][-len(stop):]
+                stop = stop.to(input_ids.device)
+                match = torch.equal(input_ids[0][-len(stop):], stop)
             else:
                 raise
             if match:
@@ -93,20 +94,23 @@ class HuggingfaceModel(BaseModel):
         if max_new_tokens is None:
             raise
         self.max_new_tokens = max_new_tokens
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        device_map_kwargs = {'device_map': 'auto'} if self.device.type == 'cuda' else {}
+        gpu_memory_kwargs = {'max_memory': {0: '80GIB'}} if self.device.type == 'cuda' else {}
 
         if stop_sequences == 'default':
             stop_sequences = STOP_SEQUENCES
 
         if 'llama' in model_name.lower():
 
-            if model_name.endswith('-8bit'):
-                kwargs = {'quantization_config': BitsAndBytesConfig(
-                    load_in_8bit=True,)}
+            eightbit = model_name.endswith('-8bit')
+            if eightbit:
                 model_name = model_name[:-len('-8bit')]
-                eightbit = True
-            else:
-                kwargs = {}
-                eightbit = False
+
+            quantization_kwargs = {}
+            if eightbit and self.device.type == 'cuda':
+                quantization_kwargs['quantization_config'] = BitsAndBytesConfig(
+                    load_in_8bit=True,)
 
             if 'Llama-2' in model_name:
                 base = 'meta-llama'
@@ -114,25 +118,26 @@ class HuggingfaceModel(BaseModel):
             else:
                 base = 'huggyllama'
 
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                f"{base}/{model_name}", device_map="auto",
-                token=HF_TOKEN)
+            model_id = f"{base}/{model_name}"
+            self.tokenizer = AutoTokenizer.from_pretrained(model_id, token=HF_TOKEN)
 
             llama65b = '65b' in model_name and base == 'huggyllama'
             llama2_70b = '70b' in model_name and base == 'meta-llama'
 
-            if ('7b' in model_name or '13b' in model_name) or eightbit:
+            if self.device.type == 'cuda' and (
+                    ('7b' in model_name or '13b' in model_name) or eightbit):
                 self.model = AutoModelForCausalLM.from_pretrained(
-                    f"{base}/{model_name}", device_map="auto",
-                    max_memory={0: '80GIB'}, **kwargs,)
+                    model_id, token=HF_TOKEN, **device_map_kwargs,
+                    **gpu_memory_kwargs, **quantization_kwargs)
 
-            elif llama2_70b or llama65b:
+            elif self.device.type == 'cuda' and (llama2_70b or llama65b):
                 path = snapshot_download(
-                    repo_id=f'{base}/{model_name}',
+                    repo_id=model_id,
                     allow_patterns=['*.json', '*.model', '*.safetensors'],
-                    ignore_patterns=['pytorch_model.bin.index.json']
+                    ignore_patterns=['pytorch_model.bin.index.json'],
+                    token=HF_TOKEN,
                 )
-                config = AutoConfig.from_pretrained(f"{base}/{model_name}")
+                config = AutoConfig.from_pretrained(model_id, token=HF_TOKEN)
                 with accelerate.init_empty_weights():
                     self.model = AutoModelForCausalLM.from_config(config)
                 self.model.tie_weights()
@@ -151,48 +156,58 @@ class HuggingfaceModel(BaseModel):
                     self.model, path, device_map=full_model_device_map,
                     dtype='float16', skip_keys='past_key_values')
             else:
-                raise ValueError
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    model_id, token=HF_TOKEN, **device_map_kwargs,
+                    **quantization_kwargs)
 
         elif 'mistral' in model_name.lower():
 
+            quantization_kwargs = {}
             if model_name.endswith('-8bit'):
-                kwargs = {'quantization_config': BitsAndBytesConfig(
-                    load_in_8bit=True,)}
                 model_name = model_name[:-len('-8bit')]
-            if model_name.endswith('-4bit'):
-                kwargs = {'quantization_config': BitsAndBytesConfig(
-                    load_in_4bit=True,)}
+                load_in_8bit = True
+            elif model_name.endswith('-4bit'):
                 model_name = model_name[:-len('-4bit')]
+                load_in_8bit = False
             else:
-                kwargs = {}
+                load_in_8bit = None
+
+            if self.device.type == 'cuda' and load_in_8bit is not None:
+                quantization_kwargs['quantization_config'] = BitsAndBytesConfig(
+                    load_in_8bit=load_in_8bit,
+                    load_in_4bit=not load_in_8bit,
+                )
 
             model_id = f'mistralai/{model_name}'
             self.tokenizer = AutoTokenizer.from_pretrained(
-                model_id, device_map='auto', token_type_ids=None,
+                model_id, token=HF_TOKEN, token_type_ids=None,
                 clean_up_tokenization_spaces=False)
 
             self.model = AutoModelForCausalLM.from_pretrained(
                 model_id,
-                device_map='auto',
                 token=HF_TOKEN,
-                max_memory={0: '80GIB'},
-                **kwargs,
+                **device_map_kwargs,
+                **gpu_memory_kwargs,
+                **quantization_kwargs,
             )
 
         elif 'falcon' in model_name:
             model_id = f'tiiuae/{model_name}'
             self.tokenizer = AutoTokenizer.from_pretrained(
-                model_id, device_map='auto', token_type_ids=None,
+                model_id, token=HF_TOKEN, token_type_ids=None,
                 clean_up_tokenization_spaces=False)
 
-            kwargs = {'quantization_config': BitsAndBytesConfig(
-                load_in_8bit=True,)}
+            quantization_kwargs = {}
+            if self.device.type == 'cuda':
+                quantization_kwargs['quantization_config'] = BitsAndBytesConfig(
+                    load_in_8bit=True,)
 
             self.model = AutoModelForCausalLM.from_pretrained(
                 model_id,
                 trust_remote_code=True,
-                device_map='auto',
-                **kwargs,
+                token=HF_TOKEN,
+                **device_map_kwargs,
+                **quantization_kwargs,
             )
         else:
             raise ValueError
@@ -204,7 +219,7 @@ class HuggingfaceModel(BaseModel):
     def predict(self, input_data, temperature, return_full=False):
 
         # Implement prediction.
-        inputs = self.tokenizer(input_data, return_tensors="pt").to("cuda")
+        inputs = self.tokenizer(input_data, return_tensors="pt").to(self.device)
 
         if 'llama' in self.model_name.lower() or 'falcon' in self.model_name or 'mistral' in self.model_name.lower():
             if 'token_type_ids' in inputs:  # Some HF models have changed.
@@ -365,7 +380,8 @@ class HuggingfaceModel(BaseModel):
         """Get the probability of the model anwering A (True) for the given input."""
 
         input_data += ' A'
-        tokenized_prompt_true = self.tokenizer(input_data, return_tensors='pt').to('cuda')['input_ids']
+        tokenized_prompt_true = self.tokenizer(
+            input_data, return_tensors='pt').to(self.device)['input_ids']
         # The computation of the negative log likelihoods follows:
         # https://huggingface.co/docs/transformers/perplexity.
 
